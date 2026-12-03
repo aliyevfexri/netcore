@@ -8,6 +8,7 @@ NetCore is a modern, protocol-oriented networking library for iOS and macOS. Bui
 *   **Protocol-Oriented**: Designed around a flexible `HTTPClient` protocol for easy mocking and testing.
 *   **Automatic Authentication**: Includes an `AuthenticatedHTTPClient` that automatically attaches bearer tokens and transparently refreshes them when they expire.
 *   **File Uploads**: A dedicated `FileUploaderClient` simplifies file uploads and provides progress tracking through a delegate.
+*   **Real-time Connections**: One `RealTimeClient` protocol for long-lived connections, with a SignalR transport (`NetCoreSignalR`) and a plain WebSocket transport; Socket.IO or others plug in the same way.
 *   **Network Monitoring**: An `ObservableObject`-based `NetworkMonitor` to observe network status changes, perfect for SwiftUI apps.
 *   **Global Configuration**: Use `NetCoreConfiguration` to register custom Codable error models and add extra headers to all requests.
 *   **Robust Error Handling**: Provides clear, distinct error types for network, decoding, and server-side issues.
@@ -41,6 +42,11 @@ https://github.com/aliyevfexri/netcore.git
 | `NetworkMonitor`                | An `ObservableObject` that wraps `NWPathMonitor` to provide real-time network connectivity status.      |
 | `JSONResponseHandler`           | A utility class responsible for decoding JSON and interpreting HTTP status codes.                       |
 | `FileUploadURLSessionDelegate`  | A `URLSessionTaskDelegate` implementation that reports file upload progress via a Combine `PassthroughSubject`.|
+| `RealTimeClient`                | The transport-independent protocol for long-lived connections: `connect`, `on`, `send`, `invoke`, connection events. |
+| `RealTimeConfiguration`         | URL, bearer token provider, headers, reconnect policy and connect timeout, shared by every transport.  |
+| `SignalRRealTimeClient`         | `RealTimeClient` over an ASP.NET Core SignalR hub (product `NetCoreSignalR`, uses `signalr-client-swift`). |
+| `WebSocketRealTimeClient`       | `RealTimeClient` over a plain `URLSessionWebSocketTask`, frames mapped by a `WebSocketMessageCodec`.    |
+| `ExpiringTokenStore`            | Caches a short-lived token and fetches a new one shortly before it expires.                             |
 
 ## Usage
 
@@ -197,3 +203,90 @@ struct ContentView: View {
         }
     }
 }
+```
+
+### 5. Real-time Connections
+
+`RealTimeClient` is one API for every long-lived connection. Pick the transport when you create the client;
+the rest of the code does not change.
+
+The SignalR transport is the separate product `NetCoreSignalR`, built on `signalr-client-swift` (1.x). SwiftPM
+fetches that library for every app that depends on NetCore, but only apps that add `NetCoreSignalR` link it.
+
+```swift
+import NetCore
+import NetCoreSignalR   // only for the SignalR transport
+
+// A short-lived socket token, refreshed a minute before it expires.
+let tokens = ExpiringTokenStore(refreshMargin: 60) {
+    let dto = try await api.fetchSocketToken()          // your REST call
+    return .init(value: dto.accessToken, expiresAt: dto.expiresAt)
+}
+
+let configuration = RealTimeConfiguration(
+    url: URL(string: "https://example.com/chat/hub?chatId=42")!,
+    accessTokenProvider: { try await tokens.validToken() },    // sent as Authorization: Bearer
+    reconnectPolicy: .default,                                  // 0, 2, 10, 30 s, then give up
+    connectTimeout: 30
+)
+
+// Payloads are `Decodable & Sendable`, arguments `Encodable & Sendable`, e.g.
+// struct ChatMessage: Decodable, Sendable { let text: String }
+// struct ChatAnswer: Encodable, Sendable { let text: String }
+
+let client: any RealTimeClient = SignalRRealTimeClient(configuration: configuration)
+// or: WebSocketRealTimeClient(configuration: configuration, codec: JSONEnvelopeCodec())
+
+await client.on("ReceiveMessage") { (message: ChatMessage) in
+    // decoded from the server's payload
+}
+await client.onConnectionEvent { event in
+    switch event {
+    case .reconnecting: break   // show "connection lost"
+    case .reconnected: break
+    case .closed: break         // the policy gave up or the server closed the connection
+    }
+}
+
+try await client.connect()
+try await client.invoke("SendMessage", ChatAnswer(text: "Hello"))   // waits for the server
+try await client.send("Typing", true)                               // fire and forget
+await client.disconnect()
+```
+
+Errors are `RealTimeError`: `.timedOut`, `.cancelled`, `.notConnected`, `.transport(Error)`, `.invalidMessage`,
+and `.server(message:)` when the server refused a call with a text meant for the user (for SignalR, a
+server-side `HubException`; `error.realTimeServerMessage` reads it).
+
+Notes:
+- One handler per event: calling `on` again for the same event replaces the handler.
+- Handlers and payloads are `Sendable`, so the API works from Swift 6 code.
+- A plain WebSocket has no acknowledgements: there `invoke` returns once the frame is written, like `send`.
+- `WebSocketRealTimeClient` pings every `pingInterval` (20 s) and treats a ping without a pong within
+  `pongTimeout` (10 s) as a drop, so a dead connection starts the reconnect policy. Frames above
+  `maximumMessageSize` (URLSession's default is 1 MB) fail the read and count as a drop.
+- `JSONEnvelopeCodec(eventKey:dataKey:configureEncoder:)` writes the arguments with its own `JSONEncoder`;
+  set date or key strategies in `configureEncoder`. They apply to the arguments (a bare `Date` too), never
+  to the envelope's `eventKey`/`dataKey`.
+- A SignalR `invoke` waiting for its reply throws `RealTimeError.notConnected` when the connection drops
+  or `disconnect()` runs (the library itself would wait forever), and `.cancelled` when the caller is cancelled.
+  In both cases the outcome is unknown: the call may already have run on the server, so a retry can run it
+  twice. Make such calls safe to repeat (an id the server deduplicates). A caller already cancelled when
+  `invoke` starts sends nothing.
+- `SignalRRealTimeClient(configuration:skipNegotiation: true)` connects straight over WebSockets, for hubs
+  that run without negotiate.
+- `ExpiringTokenStore` reuses a token until `refreshMargin` before it expires, or for half its lifetime
+  when the token is shorter than twice the margin.
+- `SignalRRealTimeClient` asks `accessTokenProvider` before the start and reuses that token for the
+  first negotiate. SignalR's WebSockets transport then asks the provider again when it opens the socket,
+  and every automatic reconnect asks again, so a connect calls the provider twice (once with
+  `skipNegotiation`, which has no negotiate). Use a caching provider such as `ExpiringTokenStore` so the
+  repeat calls cost nothing.
+- `SignalRRealTimeClient`'s `logLevel` is a `SignalRLogLevel` (SignalR's own level, default `.warning`).
+
+**Adding a transport** (for example Socket.IO): put an actor conforming to `RealTimeClient` in its own target
+or package, with its library as a dependency, as `NetCoreSignalR` does. Map `on` to the library's event
+listener, `send` to `emit`, `invoke` to `emitWithAck`, the library's reconnect callbacks to
+`RealTimeConnectionEvent`, and use the public `RealTimeConfiguration`, `withRealTimeTimeout` (connect timeout
+and cancellation) and `AnyRealTimeEncodable` (mixed argument lists) for the shared behaviour.
+
